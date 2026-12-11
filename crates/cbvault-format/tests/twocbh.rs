@@ -305,3 +305,54 @@ fn a_base_name_containing_a_dot_is_not_truncated() {
 
     std::fs::remove_dir_all(&dir).ok();
 }
+
+/// Rewrites a revision-5 `.2cbh` as revision 6 (Mega Database 2027): every
+/// record grows to `stride` bytes, the same 192 followed by trailing bytes, and
+/// the file header states the new size at `0x0a` and revision 6 at `0x0d`.
+fn to_stride(stem: &Path, stride: u16) {
+    let path = twocbh::sibling(stem, ".2cbh");
+    let old = std::fs::read(&path).unwrap();
+    let mut new = Vec::new();
+    for (i, rec) in old.as_chunks::<192>().0.iter().enumerate() {
+        let mut rec = rec.to_vec();
+        if i == 0 {
+            rec[0x0a..0x0c].copy_from_slice(&stride.to_le_bytes());
+            rec[0x0d] = 6;
+        }
+        new.extend(rec);
+        new.extend((-1i64).to_le_bytes());
+        new.resize(new.len() + usize::from(stride) - 200, 0x58);
+    }
+    std::fs::write(&path, new).unwrap();
+}
+
+#[test]
+fn revision_6_records_are_208_bytes_with_the_same_first_192() {
+    with_set("rev6", 3, true, |stem| {
+        let before: Vec<_> = {
+            let headers = Headers::open(stem).unwrap();
+            (1..=3).map(|id| headers.record(id).unwrap().bytes().to_vec()).collect()
+        };
+        to_stride(stem, 208);
+        let headers = Headers::open(stem).expect("open a revision-6 .2cbh");
+        assert_eq!(headers.records(), 4);
+        assert_eq!(headers.games(), 3);
+        assert_eq!(headers.file_header().unwrap().stated_record_size(), 208);
+        for (id, bytes) in (1..=3).zip(&before) {
+            assert_eq!(headers.record(id).unwrap().bytes(), &bytes[..], "record {id}");
+        }
+        let mut buf = vec![0u8; 3 * 192];
+        assert_eq!(headers.read_records(1, 3, &mut buf).unwrap(), 3);
+        assert_eq!(buf, before.concat());
+        assert!(headers.record(4).is_err());
+    });
+}
+
+#[test]
+fn record_sizes_other_than_192_or_208_are_refused() {
+    with_set("rev6-bad", 1, false, |stem| {
+        to_stride(stem, 200);
+        let err = Headers::open(stem).expect_err("200-byte records");
+        assert!(err.to_string().contains("record size 200"), "{err}");
+    });
+}
