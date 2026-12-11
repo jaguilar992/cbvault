@@ -54,8 +54,8 @@ mod tests;
 pub use convert::{ConvertStats, DEFAULT_BATCH, convert_parallel, for_each_game, for_each_range};
 pub use namebase::{Entities, Found, Name, Via};
 pub use search::{
-    AllOf, Filter, Hit, IdSet, Match, PositionQuery, PositionSearch, Range, Scan, SearchStats, any_player,
-    for_each_position_key, scan, scan_range,
+    AllOf, Filter, Hit, IdSet, Match, PositionQuery, PositionSearch, Range, Scan, SearchHeader, SearchStats,
+    any_player, for_each_position_key, scan, scan_range,
 };
 pub use sink::{GameHeaderRef, GameRef, GameSink};
 pub use walk::{Flow, GameBuf, MovesBuf, Names};
@@ -1104,6 +1104,34 @@ impl Database {
                 buf.view(id, header, self, want_annotations)
             }
         }
+    }
+
+    /// Game `id`'s header and main line in `buf`, without resolving its names
+    /// or reading its annotations: [`Database::game`] for a caller that reads
+    /// many games and shows none of them, such as a position search. On a 2CBH
+    /// set the names are five `.2lid` lookups per game, which on a database
+    /// larger than the page cache cost more than the moves themselves. The
+    /// names in the returned [`GameRef`] are empty.
+    pub fn game_moves<'a>(&'a self, id: u32, buf: &'a mut GameBuf) -> Result<GameRef<'a>> {
+        let header = self.header_ref(id)?;
+        let at = self.move_offset(&header)?;
+        match &self.backend {
+            Backend::Classic(_) => {
+                let mut record = Vec::new();
+                let bytes = convert::move_record(self.moves()?, at, &mut record)?;
+                let game = GameMoves::parse(&self.members.moves, bytes)?;
+                buf.walk(id, at, &game)?;
+            }
+            Backend::TwoCbh(_) => {
+                let seg = self.moves_segment()?;
+                let seg_rec = seg.record_at(at)?;
+                let game =
+                    cbvault_format::twocbh::moves::GameMoves::from_record(&self.members.moves, seg_rec.record())?;
+                buf.walk_v2(id, at, &game)?;
+            }
+        }
+        walk::clear_names(buf);
+        buf.view(id, header, self, false)
     }
 
     /// Exports game `id` as a PGN string, using `buf`'s annotation preference.
